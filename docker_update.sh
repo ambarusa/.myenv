@@ -106,6 +106,12 @@ process_service_update() {
 
     old_short=$(short_image_id "$old_image_id")
 
+    if [[ "$dry_run" -eq 1 ]]; then
+        echo "[$service] dry run: current image $image_ref ($old_short)"
+        echo "[$service] dry run: would pull image and restart service if updated"
+        return 0
+    fi
+
     if "${compose_cmd[@]}" pull "$service"; then
         # Re-inspect the image name to get the SHA of the freshly pulled image.
         # If this fails something is seriously wrong — warn and skip rather
@@ -152,11 +158,55 @@ process_service_update() {
     # Old images are cleaned up by docker image prune at the end when unused.
 }
 
+usage() {
+    cat <<EOF
+Usage: $0 [--ntfy-base-url URL] [--ntfy-topic TOPIC] [--dry-run] <compose-root-or-file>
+
+If the argument is a directory, the script scans one level deep into immediate
+subdirectories and finds compose YAML files such as docker-compose.yml,
+/docker-compose.yaml, compose.yml or compose.yaml.
+If the argument is a file, it is used directly as the compose config.
+
+Options:
+  --dry-run, -n    Show planned actions without pulling, restarting, or pruning.
+EOF
+    exit 1
+}
+
+find_compose_files() {
+    local path="$1"
+    local file
+    local -a files=()
+
+    if [[ -f "$path" ]]; then
+        files+=("$path")
+    elif [[ -d "$path" ]]; then
+        shopt -s nullglob
+        for dir in "$path"/*; do
+            if [[ -d "$dir" ]]; then
+                for file in "$dir"/docker-compose.{yml,yaml} "$dir"/compose.{yml,yaml}; do
+                    if [[ -f "$file" ]]; then
+                        files+=("$file")
+                    fi
+                done
+            fi
+        done
+        shopt -u nullglob
+    else
+        echo "Compose root not found: $path"
+        exit 1
+    fi
+
+    printf '%s\n' "${files[@]}"
+}
+
 # Update only running services for a compose file, one-by-one.
 execute_docker_commands() {
-    local config_file=""
+    local root_path=""
     local ntfy_topic="docker_update"
+    local dry_run=0
     local -a compose_cmd
+    local -a config_files
     local service
     local warning_messages=""
     local warning_count=0
@@ -167,14 +217,6 @@ execute_docker_commands() {
     # Parse command line arguments
     while [[ "$#" -gt 0 ]]; do
         case "$1" in
-            --config)
-                if [[ -z "$2" ]]; then
-                    echo "Missing value for --config"
-                    exit 1
-                fi
-                config_file="$2"
-                shift
-                ;;
             --ntfy-base-url)
                 if [[ -z "$2" ]]; then
                     echo "Missing value for --ntfy-base-url"
@@ -191,44 +233,71 @@ execute_docker_commands() {
                 ntfy_topic="$2"
                 shift
                 ;;
-            *)
+            --dry-run|-n)
+                dry_run=1
+                ;;
+            --help|-h)
+                usage
+                ;;
+            --*)
                 echo "Unknown argument: $1"
-                exit 1
+                usage
+                ;;
+            *)
+                if [[ -n "$root_path" ]]; then
+                    echo "Only one compose root or file path is accepted."
+                    usage
+                fi
+                root_path="$1"
                 ;;
         esac
         shift
     done
 
-    compose_cmd=(docker compose)
-    if [[ -n "$config_file" ]]; then
-        if [[ ! -f "$config_file" ]]; then
-            echo "Config file not found: $config_file"
-            exit 1
-        fi
-        compose_cmd+=(-f "$config_file")
+    if [[ -z "$root_path" ]]; then
+        echo "Missing compose root directory or compose file path."
+        usage
     fi
 
-    if ! "${compose_cmd[@]}" config -q >/dev/null 2>&1; then
-        if [[ -n "$config_file" ]]; then
-            echo "Invalid Docker Compose config: $config_file"
-        else
-            echo "No Docker Compose file found. Run from your project root or pass --config <file>."
-        fi
+    mapfile -t config_files < <(find_compose_files "$root_path")
+
+    if [[ ${#config_files[@]} -eq 0 ]]; then
+        echo "No compose YAML files found under: $root_path"
         exit 1
     fi
 
-    mapfile -t running_services < <("${compose_cmd[@]}" ps --services --status running)
-
-    if [[ ${#running_services[@]} -eq 0 ]]; then
-        echo "No running services found for config: $config_file"
-        exit 0
-    fi
-
-    for service in "${running_services[@]}"; do
-        process_service_update "$service"
+    echo "Found compose files:"
+    for file in "${config_files[@]}"; do
+        echo "  $file"
     done
 
-    docker image prune -f >/dev/null
+    if [[ "$dry_run" -eq 1 ]]; then
+        echo "Dry run enabled: no pull, restart, or prune actions will be executed."
+    fi
+
+    for config_file in "${config_files[@]}"; do
+        compose_cmd=(docker compose -f "$config_file")
+
+        if ! "${compose_cmd[@]}" config -q >/dev/null 2>&1; then
+            echo "Invalid Docker Compose config: $config_file"
+            exit 1
+        fi
+
+        mapfile -t running_services < <("${compose_cmd[@]}" ps --services --status running)
+
+        if [[ ${#running_services[@]} -eq 0 ]]; then
+            echo "No running services found for config: $config_file"
+            continue
+        fi
+
+        for service in "${running_services[@]}"; do
+            process_service_update "$service"
+        done
+    done
+
+    if [[ "$dry_run" -eq 0 ]]; then
+        docker image prune -f >/dev/null
+    fi
 
     if [[ "$warning_count" -gt 0 ]]; then
         overall_status="Finished with warnings. Updated containers: $updated_count"
