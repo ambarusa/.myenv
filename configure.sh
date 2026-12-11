@@ -6,6 +6,34 @@ set -e
 # Installs dependencies, sets up Oh-My-Zsh, and configures plugins & themes
 # ============================================================================
 
+SKIP_PACKAGES=false
+
+usage() {
+    echo "Usage: sudo $0 [--skip-packages]"
+    echo
+    echo "Options:"
+    echo "  --skip-packages  Skip package list updates and package installation"
+    echo "  -h, --help       Show this help message"
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --skip-packages)
+            SKIP_PACKAGES=true
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+    shift
+done
+
 # Verify running with sudo
 if [ "$EUID" -ne 0 ]; then
     echo "Error: This script must be run with sudo."
@@ -47,8 +75,27 @@ install_package() {
         return 0
     fi
     
-    echo "✗ Failed to install $pkg."
+    echo "✗ Failed to install $pkg. Install it manually corresponding to your system."
     return 1
+}
+
+# Initialize all repositories registered in .gitmodules.
+initialize_submodules() {
+    local quoted_script_dir
+
+    if ! command -v git >/dev/null 2>&1; then
+        echo "✗ git is required to initialize submodules."
+        return 1
+    fi
+
+    printf -v quoted_script_dir '%q' "$SCRIPT_DIR"
+    echo "→ Initializing submodule repositories..."
+    if ! su "$ORIGINAL_USER" -c "git -C $quoted_script_dir submodule update --init --recursive"; then
+        echo "✗ Failed to initialize submodule repositories."
+        return 1
+    fi
+
+    echo "✓ Submodule repositories are ready."
 }
 
 # Install Oh-My-Zsh
@@ -111,20 +158,27 @@ link_config() {
 # Main Execution
 # ============================================================================
 
-echo "Updating package lists..."
-if ! apt-get update -qq; then
-    echo "✗ Failed to update package lists."
-    exit 1
+if [ "$SKIP_PACKAGES" = false ]; then
+    echo "Updating package lists..."
+    if ! apt-get update -qq; then
+        echo "✗ Failed to update package lists."
+        exit 1
+    fi
+
+    # Install dependencies
+    echo
+    echo "Installing dependencies..."
+    install_package zsh || exit 1
+    install_package tmux || exit 1
+    install_package bat || exit 1
+    install_package lsd || exit 1
+    install_package fastfetch || exit 1
+else
+    echo "Skipping package list updates and package installation."
 fi
 
-# Install dependencies
 echo
-echo "Installing dependencies..."
-install_package zsh || exit 1
-install_package tmux || exit 1
-install_package bat || exit 1
-install_package lsd || exit 1
-install_package neofetch || exit 1
+initialize_submodules || exit 1
 
 # Install and configure Oh-My-Zsh
 echo
